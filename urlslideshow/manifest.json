@@ -1,8 +1,8 @@
 {
     "name": "Url Slideshow",
-    "author": "",
+    "author": "proddi@splatterladder.com",
     "homepage_url": "https://github.com/proddi/urlslideshow",
-    "version": "0.6.0",
+    "version": "0.5.2",
     "manifest_version": 3,
     "icons": {
         "16": "icons/slideshow-16.png",
@@ -13,6 +13,7 @@
     "action": {
         "default_icon": {
             "16": "icons/slideshow-16.png",
+            "24": "icons/slideshow-24.png",
             "32": "icons/slideshow-32.png"
         },
         "default_title": "Start/Stop the show..."

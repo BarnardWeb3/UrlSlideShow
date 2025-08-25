@@ -1,15 +1,66 @@
 var icons = {
     stopped: {
-        "24": "icons/slideshow-24.png",
-        "32": "icons/slideshow-32.png"
+        16: "icons/slideshow-16.png",
+        24: "icons/slideshow-24.png",
+        32: "icons/slideshow-32.png"
     },
     running: {
-        "24": "icons/slideshow-running-24.png",
-        "32": "icons/slideshow-running-32.png"
+        16: "icons/slideshow-running-16.png",
+        24: "icons/slideshow-running-24.png",
+        32: "icons/slideshow-running-32.png"
     }
 };
 
-// SlideShow class (merged from SlideShow.js)
+// Cache for ImageData variants of icons prepared in the service worker
+var iconImageDataCache = { stopped: {}, running: {} };
+
+async function loadIconAsImageData(path, size) {
+    try {
+        var url = chrome.runtime.getURL(path);
+        var response = await fetch(url);
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        var blob = await response.blob();
+        var bitmap = await createImageBitmap(blob, { resizeWidth: size, resizeHeight: size });
+        var canvas = new OffscreenCanvas(size, size);
+        var ctx = canvas.getContext("2d");
+        ctx.clearRect(0, 0, size, size);
+        ctx.drawImage(bitmap, 0, 0, size, size);
+        var imageData = ctx.getImageData(0, 0, size, size);
+        return imageData;
+    } catch (e) {
+        console.error("loadIconAsImageData failed for", path, size, e);
+        throw e;
+    }
+}
+
+async function prepareIcons() {
+    try {
+        for (var state of ["stopped", "running"]) {
+            var mapping = icons[state];
+            for (var size of Object.keys(mapping)) {
+                var numericSize = parseInt(size, 10);
+                iconImageDataCache[state][numericSize] = await loadIconAsImageData(mapping[size], numericSize);
+            }
+        }
+        console.log("Icon imageData prepared");
+    } catch (e) {
+        console.warn("prepareIcons encountered an error; will fallback to path mode where needed", e);
+    }
+}
+
+async function setActionIconByState(state) {
+    var data = iconImageDataCache[state];
+    if (data && Object.keys(data).length) {
+        try {
+            await chrome.action.setIcon({ imageData: data });
+            return;
+        } catch (e) {
+            console.warn("setIcon imageData failed; fallback to path", e);
+        }
+    }
+    await chrome.action.setIcon({ path: icons[state] });
+}
+// SlideShow class
 function SlideShow(options) {
     var noFunc = function() {};
     this.slides = options.slides || [];
@@ -134,29 +185,57 @@ async function loadShow() {
         autostart: !!data.autostart,
         fullscreen: !!data.fullscreen,
         onstart: function() {
-            chrome.action.setIcon({ path: icons.running });
-            chrome.contextMenus.update(startStopMenuItem, { title: "Stop slideshow" });
-        },
-        onstop: function() {
-            chrome.action.setIcon({ path: icons.stopped });
-            chrome.contextMenus.update(startStopMenuItem, { title: "Start slideshow" });
-        },
-        onSlideAdded: function(slide) {
-            console.log("new slide", slide);
-            return chrome.contextMenus.create({
-                type: "normal",
-                title: slide.url,
-                parentId: "slidesId",
-                contexts: ["action"],
-                onclick: function() {
-                    show.gotoSlideByUrl(slide.url);
+            console.log("Attempting to set running icon:", icons.running);
+            setActionIconByState("running").catch(function(e) {
+                console.error("Failed to set running icon via imageData and path fallback:", e);
+            });
+            chrome.contextMenus.update(startStopMenuItem, { title: "Stop slideshow" }, () => {
+                if (chrome.runtime.lastError) {
+                    console.error("Failed to update menu:", chrome.runtime.lastError.message);
                 }
             });
         },
+        onstop: function() {
+            console.log("Attempting to set stopped icon:", icons.stopped);
+            setActionIconByState("stopped").catch(function(e) {
+                console.error("Failed to set stopped icon via imageData and path fallback:", e);
+            });
+            chrome.contextMenus.update(startStopMenuItem, { title: "Start slideshow" }, () => {
+                if (chrome.runtime.lastError) {
+                    console.error("Failed to update menu:", chrome.runtime.lastError.message);
+                }
+            });
+        },
+        onSlideAdded: function(slide) {
+            console.log("new slide", slide);
+            const menuId = `slide-${show.getSlides().length-1}`;
+            chrome.contextMenus.create({
+                id: menuId,
+                type: "normal",
+                title: slide.url,
+                parentId: "gotoMenuItem",
+                contexts: ["action"]
+            }, () => {
+                if (chrome.runtime.lastError) {
+                    console.error(`Failed to create slide menu for ${slide.url}:`, chrome.runtime.lastError.message);
+                }
+            });
+            return menuId;
+        },
         onSlideRemoved: function(slide, data) {
-            chrome.contextMenus.remove(data);
+            if (data) {
+                chrome.contextMenus.remove(data, () => {
+                    if (chrome.runtime.lastError) {
+                        console.error("Failed to remove menu:", chrome.runtime.lastError.message);
+                    }
+                });
+            }
             console.log("slide removed", slide);
         }
+    });
+    // Initialize slide menus
+    show.getSlides().forEach(slide => {
+        slide._meta = show.onSlideAdded(slide);
     });
 }
 
@@ -174,53 +253,107 @@ async function saveShow(show) {
 let startStopMenuItem, addUrlMenuItem, removeUrlMenuItem;
 
 function initContextMenus() {
-    startStopMenuItem = chrome.contextMenus.create({
-        type: "normal",
-        title: "Start Slideshow",
-        contexts: ["action"],
-        onclick: function() {
-            show.startStop();
+    chrome.contextMenus.removeAll(() => {
+        if (chrome.runtime.lastError) {
+            console.error("Failed to remove existing menus:", chrome.runtime.lastError.message);
         }
-    });
 
-    addUrlMenuItem = chrome.contextMenus.create({
-        type: "normal",
-        title: "Add this page",
-        contexts: ["action"],
-        onclick: async function() {
-            const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-            if (tab && tab.url) {
-                show.addSlide({ url: tab.url });
-                await saveShow(show);
-                updateActiveUrl(tab.url);
+        startStopMenuItem = chrome.contextMenus.create({
+            id: "startStopMenuItem",
+            type: "normal",
+            title: "Start Slideshow",
+            contexts: ["action"]
+        }, () => {
+            if (chrome.runtime.lastError) {
+                console.error("Failed to create start/stop menu:", chrome.runtime.lastError.message);
             }
-        }
-    });
+        });
 
-    removeUrlMenuItem = chrome.contextMenus.create({
-        type: "normal",
-        title: "Remove this page",
-        contexts: ["action"],
-        onclick: async function() {
-            const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-            if (tab && tab.url) {
-                show.removeSlideByUrl(tab.url);
-                await saveShow(show);
-                updateActiveUrl(tab.url);
+        addUrlMenuItem = chrome.contextMenus.create({
+            id: "addUrlMenuItem",
+            type: "normal",
+            title: "Add this page",
+            contexts: ["action"]
+        }, () => {
+            if (chrome.runtime.lastError) {
+                console.error("Failed to create add page menu:", chrome.runtime.lastError.message);
             }
-        }
-    });
+        });
 
-    chrome.contextMenus.create({
-        type: "normal",
-        title: "Goto Slides",
-        id: "slidesId",
-        contexts: ["action"]
+        removeUrlMenuItem = chrome.contextMenus.create({
+            id: "removeUrlMenuItem",
+            type: "normal",
+            title: "Remove this page",
+            contexts: ["action"]
+        }, () => {
+            if (chrome.runtime.lastError) {
+                console.error("Failed to create remove page menu:", chrome.runtime.lastError.message);
+            }
+        });
+
+        chrome.contextMenus.create({
+            id: "gotoMenuItem",
+            type: "normal",
+            title: "Goto Slides",
+            contexts: ["action"]
+        }, () => {
+            if (chrome.runtime.lastError) {
+                console.error("Failed to create slides menu:", chrome.runtime.lastError.message);
+            }
+        });
+
+        // Add existing slides
+        show.getSlides().forEach(slide => {
+            slide._meta = show.onSlideAdded(slide);
+        });
     });
 }
 
+// Context menu click handler
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+    console.log("Context menu clicked:", info.menuItemId);
+    try {
+        switch (info.menuItemId) {
+            case "startStopMenuItem":
+                show.startStop();
+                break;
+            case "addUrlMenuItem":
+                if (tab && tab.url && tab.url.startsWith('http')) {
+                    show.addSlide({ url: tab.url });
+                    await saveShow(show);
+                    updateActiveUrl(tab.url);
+                } else {
+                    console.error("Invalid URL:", tab.url);
+                }
+                break;
+            case "removeUrlMenuItem":
+                if (tab && tab.url) {
+                    show.removeSlideByUrl(tab.url);
+                    await saveShow(show);
+                    updateActiveUrl(tab.url);
+                } else {
+                    console.error("No valid tab or URL:", tab);
+                }
+                break;
+            default:
+                if (info.menuItemId.startsWith("slide-")) {
+                    const url = show.getSlides().find(slide => `slide-${show.getSlides().indexOf(slide)}` === info.menuItemId)?.url;
+                    if (url) {
+                        show.gotoSlideByUrl(url);
+                    } else {
+                        console.error("Slide URL not found for menu:", info.menuItemId);
+                    }
+                }
+                break;
+        }
+    } catch (error) {
+        console.error(`Error handling menu ${info.menuItemId}:`, error);
+    }
+});
+
 // Action click handler
 chrome.action.onClicked.addListener(function() {
+    console.log("Action icon clicked");
     show.startStop();
 });
 
@@ -237,23 +370,42 @@ chrome.runtime.onMessage.addListener(function(message, sender, sendResponse) {
                     }
                 }
             }
+            sendResponse({ success: true });
             break;
         case "getSlides":
-            sendResponse({
-                slides: show.getSlides(),
-                defaultSleep: show.defaultSleep,
-                autostart: show.autostart,
-                fullscreen: show.fullscreen
-            });
-            break;
+            (async function() {
+                try {
+                    if (!show) await loadShow();
+                    sendResponse({
+                        slides: show.getSlides(),
+                        defaultSleep: show.defaultSleep,
+                        autostart: show.autostart,
+                        fullscreen: show.fullscreen
+                    });
+                } catch (e) {
+                    console.error("getSlides failed", e);
+                    sendResponse({ success: false, error: String(e) });
+                }
+            })();
+            return true;
         case "putSlides":
-            show.setSlides(message.slides);
-            show.defaultSleep = message.defaultSleep || 60;
-            show.autostart = message.autostart;
-            show.fullscreen = message.fullscreen;
-            saveShow(show);
-            break;
+            (async function() {
+                try {
+                    if (!show) await loadShow();
+                    show.setSlides(message.slides);
+                    show.defaultSleep = message.defaultSleep || 60;
+                    show.autostart = message.autostart;
+                    show.fullscreen = message.fullscreen;
+                    await saveShow(show);
+                    sendResponse({ success: true });
+                } catch (e) {
+                    console.error("putSlides failed", e);
+                    sendResponse({ success: false, error: String(e) });
+                }
+            })();
+            return true; // Keep the message channel open for async response
     }
+    return false; // Default: no async response needed
 });
 
 // Active tab tracking
@@ -262,8 +414,16 @@ let activeTabId, activeUrl;
 function updateActiveUrl(url) {
     activeUrl = url;
     var inRotation = show.findSlideByUrl(activeUrl);
-    chrome.contextMenus.update(addUrlMenuItem, { enabled: !inRotation });
-    chrome.contextMenus.update(removeUrlMenuItem, { enabled: !!inRotation });
+    chrome.contextMenus.update(addUrlMenuItem, { enabled: !inRotation }, () => {
+        if (chrome.runtime.lastError) {
+            console.error("Failed to update add menu:", chrome.runtime.lastError.message);
+        }
+    });
+    chrome.contextMenus.update(removeUrlMenuItem, { enabled: !!inRotation }, () => {
+        if (chrome.runtime.lastError) {
+            console.error("Failed to update remove menu:", chrome.runtime.lastError.message);
+        }
+    });
 }
 
 chrome.tabs.onActivated.addListener(async function(activeInfo) {
@@ -284,6 +444,13 @@ chrome.tabs.onUpdated.addListener(function(tabId, changeInfo, tab) {
 // Initialize
 (async () => {
     await loadShow();
+    await prepareIcons();
+    chrome.runtime.onInstalled.addListener(() => {
+        initContextMenus();
+    });
+    chrome.runtime.onStartup.addListener(() => {
+        initContextMenus();
+    });
     initContextMenus();
     if (show.autostart) show.startStop();
 })();

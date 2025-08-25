@@ -1,60 +1,72 @@
-window.onload = async function() {
-    const URLTemplate = new Template(document.querySelector("[template=url]"));
-    const nodes = [];
+document.addEventListener('DOMContentLoaded', function() {
+    const urls = document.querySelector('#urls');
+    const add = document.querySelector('#add');
+    const save = document.querySelector('#save');
+    const defaultTime = document.querySelector('#defaultTime');
+    const autostart = document.querySelector('#autostart');
+    const fullscreen = document.querySelector('#fullscreen');
+    const template = document.querySelector('#url');
 
-    // Get settings from storage
-    const settings = await chrome.storage.local.get(['slides', 'defaultSleep', 'autostart', 'fullscreen']);
-    console.log("got", settings);
-
-    document.getElementById("defaultTime").value = settings.defaultSleep || 60;
-    document.getElementById("autostart").checked = settings.autostart || false;
-    document.getElementById("fullscreen").checked = settings.fullscreen || false;
-
-    (settings.slides || []).forEach(function(slide) {
-        const clone = URLTemplate.clone(slide).append();
-        clone.find("input[type=button]").onclick = function() {
-            chrome.runtime.sendMessage({
-                type: "goto",
-                url: clone.find("input[type=text]").value
-            });
-        };
-        nodes.push(clone);
-    });
-
-    // Add URL line
-    document.getElementById("add").onclick = function() {
-        const clone = URLTemplate.clone({ url: "", sleep: "" }).append();
-        clone.find("input[type=button]").onclick = function() {
-            chrome.runtime.sendMessage({
-                type: "goto",
-                url: clone.find("input[type=text]").value
-            });
-        };
-        nodes.push(clone);
-    };
-
-    // Save button
-    document.getElementById("save").onclick = async function() {
-        const slides = buildSlides(nodes);
-        await chrome.runtime.sendMessage({
-            type: "putSlides",
-            slides: slides,
-            defaultSleep: parseInt(document.getElementById("defaultTime").value) || 60,
-            autostart: document.getElementById("autostart").checked,
-            fullscreen: document.getElementById("fullscreen").checked
-        });
-        window.close();
-    };
-
-    // Build slides array from input elements
     function buildSlides(nodes) {
         return nodes.map(function(node) {
+            const urlInput = node.querySelector('input[type=text]');
+            const sleepInput = node.querySelector('input[type=number]');
+            const sleepValue = parseInt(sleepInput.value);
             return {
-                url: node.node.querySelector('input[type=text]').value,
-                sleep: parseInt(node.node.querySelector('input[type=number]').value) || 0
+                url: urlInput.value.trim(),
+                sleep: Number.isFinite(sleepValue) && sleepValue >= 0 ? sleepValue : 0
             };
         }).filter(function(slide) {
-            return !!slide.url;
+            return slide.url && slide.url.startsWith('http');
         });
     }
-};
+
+    function loadSlides() {
+        chrome.runtime.sendMessage({ type: 'getSlides' }, function(response) {
+            urls.innerHTML = '';
+            response.slides.forEach(function(slide) {
+                const node = template.content.cloneNode(true);
+                node.querySelector('input[type=text]').value = slide.url;
+                node.querySelector('input[type=number]').value = Number.isFinite(slide.sleep) ? slide.sleep : 0;
+                node.querySelector('input[type=button]').addEventListener('click', function() {
+                    this.parentNode.remove();
+                });
+                urls.appendChild(node);
+            });
+            defaultTime.value = response.defaultSleep || 60;
+            autostart.checked = response.autostart;
+            fullscreen.checked = response.fullscreen;
+        });
+    }
+
+    add.addEventListener('click', function() {
+        const node = template.content.cloneNode(true);
+        node.querySelector('input[type=text]').value = '';
+        node.querySelector('input[type=number]').value = defaultTime.value || 0;
+        node.querySelector('input[type=button]').addEventListener('click', function() {
+            this.parentNode.remove();
+        });
+        urls.appendChild(node);
+    });
+
+    save.addEventListener('click', function() {
+        const slides = buildSlides(Array.from(urls.querySelectorAll('[template=url]')));
+        const defaultSleep = parseInt(defaultTime.value) || 60;
+        chrome.runtime.sendMessage({
+            type: 'putSlides',
+            slides: slides,
+            defaultSleep: defaultSleep,
+            autostart: autostart.checked,
+            fullscreen: fullscreen.checked
+        }, function(response) {
+            if (response && response.success) {
+                console.log('Slides saved successfully:', slides);
+                alert('Parameters saved');
+            } else {
+                console.error('Failed to save slides:', response);
+            }
+        });
+    });
+
+    loadSlides();
+});
